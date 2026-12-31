@@ -101,10 +101,12 @@ function proxyToDevice(device, req, res, body) {
   };
 
   const proxyReq = https.request(options, (proxyRes) => {
-    // The device answers JSON-RPC: a redirect is never passed on to the caller
-    const { location, ...headers } = proxyRes.headers;
+    // The device answers JSON-RPC: only these headers go back, and a redirect becomes an error
+    for (const name of ['content-type', 'cache-control', 'mcp-session-id']) {
+      if (proxyRes.headers[name]) res.setHeader(name, proxyRes.headers[name]);
+    }
     const isRedirect = proxyRes.statusCode >= 300 && proxyRes.statusCode < 400;
-    res.writeHead(isRedirect ? 502 : proxyRes.statusCode, headers);
+    res.writeHead(isRedirect ? 502 : proxyRes.statusCode);
     proxyRes.pipe(res);
   });
 
