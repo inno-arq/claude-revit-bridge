@@ -3,8 +3,9 @@
 
 'use strict';
 
-const http = require('http');
-const crypto = require('crypto');
+const http = require('node:http');
+const https = require('node:https');
+const crypto = require('node:crypto');
 
 const PORT = Number(process.env.PORT || 8080);
 const HUB_SECRET = process.env.HUB_SECRET || '';  // For admin operations
@@ -46,13 +47,50 @@ function parseBody(req) {
   });
 }
 
+// Domains where a device tunnel may live. Named tunnels need their own domain in TUNNEL_DOMAINS (comma separated).
+const TUNNEL_DOMAINS = (process.env.TUNNEL_DOMAINS || 'trycloudflare.com')
+  .split(',').map((d) => d.trim().toLowerCase()).filter(Boolean);
+
+// A tunnel is an https URL on a direct subdomain of an allowed domain, on the default port.
+// Returns { hostname, pathname } built from the allowed domain, or null.
+function parseTunnelUrl(value) {
+  let url;
+  try { url = new URL(String(value)); }
+  catch { return null; }
+  if (url.protocol !== 'https:' || url.username || url.password || url.port) return null;
+  const domain = TUNNEL_DOMAINS.find((d) => url.hostname.endsWith(`.${d}`));
+  if (!domain) return null;
+  const label = url.hostname.slice(0, -(domain.length + 1));
+  if (!/^[a-z0-9-]{1,63}$/.test(label)) return null;
+  return { hostname: `${label}.${domain}`, pathname: url.pathname };
+}
+
+// Keep only the known metadata fields, as short strings
+const METADATA_FIELDS = ['deviceName', 'revitYear', 'installedAt'];
+function cleanMetadata(input) {
+  const clean = {};
+  for (const field of METADATA_FIELDS) {
+    const value = input?.[field];
+    if (typeof value === 'string' || typeof value === 'number') clean[field] = String(value).slice(0, 200);
+  }
+  return clean;
+}
+
 // Proxy request to device
-async function proxyToDevice(device, req, res, body) {
-  const url = new URL(device.tunnelUrl);
+function proxyToDevice(device, req, res, body) {
+  const url = parseTunnelUrl(device.tunnelUrl);
+  if (!url) {
+    res.writeHead(502, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      jsonrpc: '2.0',
+      error: { code: -32000, message: 'Device unreachable: invalid tunnel URL' }
+    }));
+    return;
+  }
 
   const options = {
     hostname: url.hostname,
-    port: url.port || 443,
+    port: 443,
     path: url.pathname,
     method: 'POST',
     headers: {
@@ -62,15 +100,21 @@ async function proxyToDevice(device, req, res, body) {
     timeout: 120000,
   };
 
-  const protocol = url.protocol === 'https:' ? require('https') : require('http');
-
-  const proxyReq = protocol.request(options, (proxyRes) => {
-    res.writeHead(proxyRes.statusCode, proxyRes.headers);
+  const proxyReq = https.request(options, (proxyRes) => {
+    // The device answers JSON-RPC: only these headers go back, and a redirect becomes an error
+    for (const name of ['content-type', 'cache-control', 'mcp-session-id']) {
+      if (proxyRes.headers[name]) res.setHeader(name, proxyRes.headers[name]);
+    }
+    const isRedirect = proxyRes.statusCode >= 300 && proxyRes.statusCode < 400;
+    res.writeHead(isRedirect ? 502 : proxyRes.statusCode);
     proxyRes.pipe(res);
   });
 
+  proxyReq.on('timeout', () => proxyReq.destroy(new Error('timeout')));
+
   proxyReq.on('error', (err) => {
-    console.error(`[hub] proxy error to ${device.tunnelUrl}: ${err.message}`);
+    console.error(`[hub] proxy error to ${url.hostname}: ${err.message}`);
+    if (res.headersSent) return res.destroy();
     res.writeHead(502, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       jsonrpc: '2.0',
@@ -114,6 +158,11 @@ const server = http.createServer(async (req, res) => {
         return res.end(JSON.stringify({ error: 'tunnelUrl required' }));
       }
 
+      if (!parseTunnelUrl(body.tunnelUrl)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'tunnelUrl must be an https URL on an allowed tunnel domain' }));
+      }
+
       if (!body.email) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ error: 'email required' }));
@@ -130,7 +179,7 @@ const server = http.createServer(async (req, res) => {
         apiKey = existing.apiKey;
         existing.tunnelUrl = body.tunnelUrl;
         existing.lastSeen = Date.now();
-        existing.metadata = { ...existing.metadata, ...body.metadata };
+        existing.metadata = { ...existing.metadata, ...cleanMetadata(body.metadata) };
         console.log(`[hub] updated device ${deviceId} for ${email}`);
       } else {
         deviceId = generateToken(8);
@@ -140,7 +189,7 @@ const server = http.createServer(async (req, res) => {
           tunnelUrl: body.tunnelUrl,
           apiKey,
           lastSeen: Date.now(),
-          metadata: body.metadata || {},
+          metadata: cleanMetadata(body.metadata),
           ownerEmail: email,
         });
 
@@ -195,7 +244,7 @@ const server = http.createServer(async (req, res) => {
 
       // Forward without the _email field
       const { _email, ...rpcPayload } = body;
-      await proxyToDevice(device, req, res, rpcPayload);
+      proxyToDevice(device, req, res, rpcPayload);
       return;
     }
 
@@ -218,8 +267,14 @@ const server = http.createServer(async (req, res) => {
 
       const body = await parseBody(req).catch(() => ({}));
       device.lastSeen = Date.now();
-      if (body.tunnelUrl) device.tunnelUrl = body.tunnelUrl;
-      if (body.metadata) Object.assign(device.metadata, body.metadata);
+      if (body.tunnelUrl) {
+        if (!parseTunnelUrl(body.tunnelUrl)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'tunnelUrl must be an https URL on an allowed tunnel domain' }));
+        }
+        device.tunnelUrl = body.tunnelUrl;
+      }
+      device.metadata = { ...device.metadata, ...cleanMetadata(body.metadata) };
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ status: 'ok' }));
@@ -276,7 +331,7 @@ const server = http.createServer(async (req, res) => {
 
       // Parse and proxy
       const body = await parseBody(req);
-      await proxyToDevice(device, req, res, body);
+      proxyToDevice(device, req, res, body);
       return;
     }
 
