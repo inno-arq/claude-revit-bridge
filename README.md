@@ -186,7 +186,7 @@ Node.js 22 (hub y gateway) · PowerShell (instalador) · plugin C# de Revit de t
 
 ## Configuración
 
-Variables de entorno del hub: `HUB_SECRET` y `PORT`. El gateway lee `PORT`, `MCP_COMMAND`, `MCP_ARGS`, `MCP_TOKEN` y `RPC_TIMEOUT_MS`. Solo nombres; los valores no van en el repo.
+Variables de entorno del hub: `HUB_SECRET`, `PORT` y `TUNNEL_DOMAINS` (dominios de túnel permitidos, separados por comas; por defecto `trycloudflare.com`; un túnel con nombre necesita el suyo aquí). El gateway lee `PORT`, `MCP_COMMAND`, `MCP_ARGS`, `MCP_TOKEN` y `RPC_TIMEOUT_MS`. Solo nombres; los valores no van en el repo.
 
 ## Documentación
 

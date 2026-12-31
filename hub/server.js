@@ -3,10 +3,9 @@
 
 'use strict';
 
-const http = require('http');
-const https = require('https');
-const crypto = require('crypto');
-const net = require('net');
+const http = require('node:http');
+const https = require('node:https');
+const crypto = require('node:crypto');
 
 const PORT = Number(process.env.PORT || 8080);
 const HUB_SECRET = process.env.HUB_SECRET || '';  // For admin operations
@@ -48,16 +47,22 @@ function parseBody(req) {
   });
 }
 
-// Only public https URLs with a DNS name are accepted as a tunnel
+// Domains where a device tunnel may live. Named tunnels need their own domain in TUNNEL_DOMAINS (comma separated).
+const TUNNEL_DOMAINS = (process.env.TUNNEL_DOMAINS || 'trycloudflare.com')
+  .split(',').map((d) => d.trim().toLowerCase()).filter(Boolean);
+
+// A tunnel is an https URL on a direct subdomain of an allowed domain, on the default port.
+// Returns { hostname, pathname } built from the allowed domain, or null.
 function parseTunnelUrl(value) {
   let url;
   try { url = new URL(String(value)); }
   catch { return null; }
-  const host = url.hostname.toLowerCase().replace(/\.$/, '');
-  const isPublicName = host.includes('.') && !host.startsWith('[') && net.isIP(host) === 0
-    && !/\.(?:internal|local|localhost)$/.test(host);
-  if (url.protocol !== 'https:' || url.username || url.password || !isPublicName) return null;
-  return url;
+  if (url.protocol !== 'https:' || url.username || url.password || url.port) return null;
+  const domain = TUNNEL_DOMAINS.find((d) => url.hostname.endsWith(`.${d}`));
+  if (!domain) return null;
+  const label = url.hostname.slice(0, -(domain.length + 1));
+  if (!/^[a-z0-9-]{1,63}$/.test(label)) return null;
+  return { hostname: `${label}.${domain}`, pathname: url.pathname };
 }
 
 // Keep only the known metadata fields, as short strings
@@ -85,7 +90,7 @@ function proxyToDevice(device, req, res, body) {
 
   const options = {
     hostname: url.hostname,
-    port: url.port || 443,
+    port: 443,
     path: url.pathname,
     method: 'POST',
     headers: {
@@ -153,7 +158,7 @@ const server = http.createServer(async (req, res) => {
 
       if (!parseTunnelUrl(body.tunnelUrl)) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ error: 'tunnelUrl must be a public https URL' }));
+        return res.end(JSON.stringify({ error: 'tunnelUrl must be an https URL on an allowed tunnel domain' }));
       }
 
       if (!body.email) {
@@ -263,7 +268,7 @@ const server = http.createServer(async (req, res) => {
       if (body.tunnelUrl) {
         if (!parseTunnelUrl(body.tunnelUrl)) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ error: 'tunnelUrl must be a public https URL' }));
+          return res.end(JSON.stringify({ error: 'tunnelUrl must be an https URL on an allowed tunnel domain' }));
         }
         device.tunnelUrl = body.tunnelUrl;
       }
